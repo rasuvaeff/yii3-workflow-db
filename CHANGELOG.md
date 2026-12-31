@@ -5,8 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 2.1.0 — 2026-12-31
 
+Run `./yii migrate:up`. On MySQL and MariaDB it rebuilds the table, and writes wait
+meanwhile: see [UPGRADE.md](UPGRADE.md) for large tables.
+
+- **Fixed (MySQL, MariaDB):** subjects and keys that differ only in case, accents or, on MariaDB, trailing spaces were one, so the transition of another order was skipped as a replay. The new migration `M261231000000MakeWorkflowTransitionKeysCaseSensitive` gives the key columns an exact collation (#18).
+- **Fixed (MySQL, MariaDB):** the loser of a race got an `IntegrityException` instead of `false`, because the second lookup does not see the row of the rival under REPEATABLE READ. The driver's error now decides (#18).
+- **Fixed:** `WorkflowTransaction::applyOnce()` rolls back when the transition was not applied. It committed what the listeners of the losing call had written. What a `TransitionReplayed` listener writes through the same connection is rolled back as well (#18).
+- **Fixed (PostgreSQL):** a value with a NUL byte is refused. It was cut there, and two keys became one (#18).
+- README: the manual recipe throws to roll back; what a transaction does not decide.
+- Tests run on PostgreSQL, MySQL and MariaDB in CI.
 - Mutation testing now counts code the tests execute but do not name in `#[Covers]`
   (`composer mutation` runs Infection with `--with-uncovered`, plus the signature-default
   ignore and the visibility mutators switched off as in the package template).

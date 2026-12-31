@@ -8,8 +8,10 @@ use Rasuvaeff\Yii3Workflow\Audit\DuplicateIdempotencyKey;
 use Rasuvaeff\Yii3Workflow\Audit\TransitionLog;
 use Rasuvaeff\Yii3Workflow\Audit\TransitionRecord;
 use Rasuvaeff\Yii3WorkflowDb\DbTransitionLog;
+use Rasuvaeff\Yii3WorkflowDb\Tests\Support\ImpersonatingConnection;
 use Testo\Assert;
 use Testo\Codecov\Covers;
+use Testo\Data\DataProvider;
 use Testo\Expect;
 use Testo\Lifecycle\AfterTest;
 use Testo\Lifecycle\BeforeTest;
@@ -149,6 +151,80 @@ final class DbTransitionLogTest
         Expect::exception(IntegrityException::class);
 
         $this->log->append($this->record(transition: 'pay', key: 'req-2'));
+    }
+
+    /**
+     * Under REPEATABLE READ the row of a rival that has just won is not visible
+     * to a second lookup. The trigger is that rival: the index refuses, and
+     * there is no row to find.
+     */
+    public function aRivalTheLookupCannotSeeIsStillAReplay(): void
+    {
+        $this->refuseInserts('UNIQUE constraint failed: workflow_transitions.workflow,'
+            . ' workflow_transitions.subject_id, workflow_transitions.idempotency_key');
+
+        Expect::exception(DuplicateIdempotencyKey::class);
+
+        $this->log->append($this->record(key: 'req-1'));
+    }
+
+    public function anotherFailureIsNotAReplayEvenWhenTheKeyIsThere(): void
+    {
+        $this->log->append($this->record(key: 'req-1'));
+        $this->refuseInserts('CHECK constraint failed: at');
+
+        Expect::exception(IntegrityException::class);
+
+        $this->log->append($this->record(key: 'req-1'));
+    }
+
+    public function aRepeatedKeyUnderAnIndexWithMoreColumnsIsFoundByTheLookup(): void
+    {
+        $this->db->createCommand(sql: 'DROP INDEX uq_workflow_transitions_idempotency')->execute();
+        $this->db->createCommand(
+            sql: 'CREATE UNIQUE INDEX uq_own ON workflow_transitions (subject_id, idempotency_key)',
+        )->execute();
+        $this->log->append($this->record(key: 'req-1'));
+
+        Expect::exception(DuplicateIdempotencyKey::class);
+
+        $this->log->append($this->record(key: 'req-1'));
+    }
+
+    /** @param \Closure(DbTransitionLog, self): mixed $call */
+    #[DataProvider('nulProvider')]
+    public function postgresRefusesANulByte(\Closure $call): void
+    {
+        $log = new DbTransitionLog(new ImpersonatingConnection(inner: $this->db, driverName: 'pgsql'));
+
+        Expect::exception(\InvalidArgumentException::class)
+            ->withMessage('PostgreSQL cannot store a NUL byte in a transition record');
+
+        $call($log, $this);
+    }
+
+    public static function nulProvider(): iterable
+    {
+        yield 'workflow' => [static fn(DbTransitionLog $l, self $t): mixed => $l->append($t->record(workflow: "x\0a"))];
+        yield 'subject' => [static fn(DbTransitionLog $l, self $t): mixed => $l->append($t->record(subjectId: "x\0a"))];
+        yield 'transition' => [static fn(DbTransitionLog $l, self $t): mixed => $l->append($t->record(transition: "x\0a"))];
+        yield 'from' => [static fn(DbTransitionLog $l, self $t): mixed => $l->append($t->record(from: "x\0a"))];
+        yield 'to' => [static fn(DbTransitionLog $l, self $t): mixed => $l->append($t->record(to: "x\0a"))];
+        yield 'key' => [static fn(DbTransitionLog $l, self $t): mixed => $l->append($t->record(key: "x\0a"))];
+        yield 'lookup, workflow' => [static fn(DbTransitionLog $l): mixed => $l->hasIdempotencyKey("x\0a", 'o-1', 'k')];
+        yield 'lookup, subject' => [static fn(DbTransitionLog $l): mixed => $l->hasIdempotencyKey('order', "x\0a", 'k')];
+        yield 'lookup, key' => [static fn(DbTransitionLog $l): mixed => $l->hasIdempotencyKey('order', 'o-1', "x\0a")];
+        yield 'history, workflow' => [static fn(DbTransitionLog $l): mixed => $l->forSubject("x\0a", 'o-1')];
+        yield 'history, subject' => [static fn(DbTransitionLog $l): mixed => $l->forSubject('order', "x\0a")];
+    }
+
+    public function otherDatabasesKeepANulByte(): void
+    {
+        $this->log->append($this->record(key: "x\0a"));
+        $this->log->append($this->record(key: "x\0b"));
+
+        Assert::true($this->log->hasIdempotencyKey('order', 'o-1', "x\0a"));
+        Assert::false($this->log->hasIdempotencyKey('order', 'o-1', "x\0c"));
     }
 
     public function theSameKeyIsFreeForAnotherSubject(): void
@@ -322,16 +398,27 @@ final class DbTransitionLogTest
         string $transition = 'pay',
         ?string $key = null,
         string $at = '2026-07-22T12:00:00+00:00',
+        string $from = 'pending',
+        string $to = 'paid',
     ): TransitionRecord {
         return new TransitionRecord(
             workflow: $workflow,
             subjectId: $subjectId,
             transition: $transition,
-            from: 'pending',
-            to: 'paid',
+            from: $from,
+            to: $to,
             at: new \DateTimeImmutable($at),
             idempotencyKey: $key,
         );
+    }
+
+    private function refuseInserts(string $message): void
+    {
+        // through PDO: yiisoft/db-sqlite splits a statement at every semicolon
+        $this->db->getActivePdo()->exec(sprintf(
+            "CREATE TRIGGER refuse BEFORE INSERT ON workflow_transitions BEGIN SELECT RAISE(ABORT, '%s'); END",
+            $message,
+        ));
     }
 
     /** Mirrors migrations/M260722000000CreateWorkflowTransitionsTable — keep both in sync. */

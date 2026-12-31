@@ -10,7 +10,8 @@ database backend for `rasuvaeff/yii3-workflow`: it implements the core's
 adds a retention command. No workflow logic lives here.
 
 Public API: `DbTransitionLog`, `WorkflowTransaction`,
-`Command\WorkflowTransitionsPruneCommand`, the migration.
+`Command\WorkflowTransitionsPruneCommand`, `WorkflowTransitionsTableName`, the
+two migrations.
 
 ## Golden rules
 
@@ -64,7 +65,17 @@ Or with Make from inside the package: `make build`, `make cs-fix`, `make psalm`,
 - `append()` translates `IntegrityException` into the core's
   `DuplicateIdempotencyKey`, but only when the record actually carries a key;
   any other integrity failure (a schema drift, a NOT NULL violation) must
-  propagate unchanged instead of being reported as a replay.
+  propagate unchanged instead of being reported as a replay. What it was is read
+  from the driver's error (`IdempotencyViolation`), never from a second lookup:
+  under REPEATABLE READ (MySQL, MariaDB) the lookup does not see the rival's row,
+  and the loser got an `IntegrityException`. The lookup is left only for an
+  answer that settles nothing (MSSQL, Oracle, an index with another name). Do not
+  match the wording: it follows `lc_messages`.
+- `M261231000000...` gives the three key columns a NO PAD binary collation on
+  MySQL and MariaDB; the default one took `dQw4` and `DqW4` for one order. A new
+  key column needs the same.
+- PostgreSQL cuts a string at a NUL byte without an error, so
+  `assertStorable()` refuses it there.
 - The audit row is written inside `apply()`, so a rejected insert leaves the
   subject mutated in memory. That is documented in both READMEs with a
   transaction recipe — keep that section accurate.
@@ -75,14 +86,17 @@ Or with Make from inside the package: `make build`, `make cs-fix`, `make psalm`,
 - The migration branches the unique index by driver: plain on MySQL/PostgreSQL/
   SQLite (NULLs are distinct), filtered (`WHERE idempotency_key IS NOT NULL`) on
   MSSQL, function-based (CASE expressions) on Oracle — both compare NULLs as
-  equal, and most audit rows carry no key. Only the SQLite branch is covered by
-  tests; treat the other two as best-effort and keep them in sync.
+  equal, and most audit rows carry no key. MSSQL and Oracle run only under a faked
+  driver name; treat them as best-effort and keep them in sync.
 - `prune()` deletes idempotency keys along with history: the replay-protection
   window equals the retention window. That trade-off is documented in both
   READMEs — keep it that way.
 - `WorkflowTransaction::applyOnce()` exists so a failed save cannot burn the
   key: the `then` closure runs inside the SAME transaction and only when the
-  transition applied. It is deliberately not bound in `config/di.php` — the
+  transition applied. When it did not, the transaction is rolled back through
+  the internal `ReplaySkipped`: the listeners of the loser have run, and
+  committing would keep their rows. This relies on the loser getting
+  `DuplicateIdempotencyKey`, not an `IntegrityException`. It is deliberately not bound in `config/di.php` — the
   container autowires it from `ConnectionInterface`.
 - `Query::all()` is typed loosely; rows go through `hydrateAll()`, which drops
   non-array rows and validates every column with `string()`. Do not "simplify"
@@ -91,7 +105,9 @@ Or with Make from inside the package: `make build`, `make cs-fix`, `make psalm`,
 - The SQL schema is declared twice: in `src/Migration/` and inline in the tests
   (and in `examples/audit-trail.php`). Change one, change all three.
 - Unit and integration tests run on in-memory SQLite through `yiisoft/db-sqlite`,
-  so the integration suite covers real SQL and the migration, with no server.
+  with no server. `Integration\CrossDatabaseTest` needs one (`WORKFLOW_TEST_DB`,
+  `WORKFLOW_TEST_PORT`, an image with `pdo_mysql` and `pdo_pgsql`); the
+  `database-integration` job in CI runs it on all three.
   `composer build` runs the unit suite; use `composer test:integration` for the
   integration suite. SQLite's type
   affinity coerces values, so type-guard tests need a genuinely wrong shape

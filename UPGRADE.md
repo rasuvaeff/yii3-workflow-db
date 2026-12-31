@@ -1,5 +1,45 @@
 # Upgrade guide
 
+## 2.0 → 2.1
+
+Run the migrations: `./yii migrate:up`.
+
+### MySQL and MariaDB: the table is rebuilt
+
+`M261231000000MakeWorkflowTransitionKeysCaseSensitive` changes the collation of
+`workflow`, `subject_id` and `idempotency_key`. Existing rows stay as they are,
+and a stricter collation cannot fail on them. On other databases it does nothing.
+
+It is one `ALTER TABLE` with `ALGORITHM=COPY`: the server copies the table and
+builds its indexes again. Reads go on, writes wait, and every audited transition
+writes. For a large table:
+
+- prune first: `./yii workflow:transitions:prune`;
+- have free disk space for a second copy;
+- run it in a maintenance window, or make the same change with
+  `pt-online-schema-change` or `gh-ost` beforehand and mark the migration as applied.
+
+It needs MySQL 8.0.17 or MariaDB, and stops with an error before changing
+anything on an older MySQL. The key columns take up to 1280 bytes in an index:
+the table must have `ROW_FORMAT=DYNAMIC`, the default.
+
+If it was interrupted, run it again. Repeating it is safe.
+
+### A call that was not applied is rolled back
+
+`WorkflowTransaction::applyOnce()` used to commit when it returned `false`. It
+now rolls back, so rows written by listeners during that call are gone. This
+includes a `TransitionReplayed` listener that writes through the same
+connection: write after the call returned `false`.
+
+If you wrote the transaction yourself after the earlier README, throw instead of
+returning on `false`: see "Transactions" in the README.
+
+### PostgreSQL: a NUL byte is refused
+
+A key, subject id or name with a NUL byte is an `InvalidArgumentException`. It
+used to be cut there without an error.
+
 ## 1.x → 2.0
 
 The bundled migration moved into the package namespace:

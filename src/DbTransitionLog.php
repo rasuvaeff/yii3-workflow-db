@@ -19,7 +19,8 @@ use Yiisoft\Db\Query\Query;
  * package: the pre-flight {@see hasIdempotencyKey()} lookup cannot decide a
  * race between two concurrent requests, but the insert can. A violation is
  * translated into {@see DuplicateIdempotencyKey}, which
- * `IdempotentWorkflow::applyOnce()` reports as a replay.
+ * `IdempotentWorkflow::applyOnce()` reports as a replay. The driver's own error
+ * tells the violation apart, see {@see IdempotencyViolation}.
  *
  * Timestamps are normalised to UTC and stored as ATOM strings, so ordering is
  * lexicographic and identical across drivers. Without the normalisation a
@@ -32,6 +33,8 @@ final readonly class DbTransitionLog implements TransitionLog
 {
     private string $table;
 
+    private string $idempotencyIndex;
+
     /**
      * @param non-empty-string $table
      *
@@ -43,18 +46,30 @@ final readonly class DbTransitionLog implements TransitionLog
     ) {
         // validation lives in the value object, so the log and the bundled
         // migration cannot disagree about what a valid table name is
-        $this->table = (new WorkflowTransitionsTableName($table))->value;
+        $name = new WorkflowTransitionsTableName($table);
+        $this->table = $name->value;
+        $this->idempotencyIndex = sprintf('uq_%s_idempotency', $name->forIndexName());
     }
 
-    /** @throws DuplicateIdempotencyKey */
+    /**
+     * @throws DuplicateIdempotencyKey
+     * @throws \InvalidArgumentException on PostgreSQL, when a value holds a NUL byte
+     */
     #[\Override]
     public function append(TransitionRecord $record): void
     {
+        $this->assertStorable(
+            $record->workflow,
+            $record->subjectId,
+            $record->transition,
+            $record->from,
+            $record->to,
+            $record->idempotencyKey ?? '',
+        );
+
         try {
             // The nested transaction is a savepoint: on PostgreSQL a failed
-            // INSERT aborts the surrounding transaction, and the
-            // hasIdempotencyKey() probe in the catch below would itself fail
-            // with "current transaction is aborted". Rolling back to the
+            // INSERT aborts the surrounding transaction. Rolling back to the
             // savepoint keeps the caller's transaction usable.
             $this->db->transaction(function () use ($record): void {
                 $this->db->createCommand()->insert($this->table, [
@@ -68,9 +83,7 @@ final readonly class DbTransitionLog implements TransitionLog
                 ])->execute();
             });
         } catch (IntegrityException $exception) {
-            if ($record->idempotencyKey === null
-                || !$this->hasIdempotencyKey($record->workflow, $record->subjectId, $record->idempotencyKey)
-            ) {
+            if ($record->idempotencyKey === null || !$this->isReplay($record, $record->idempotencyKey, $exception)) {
                 throw $exception;
             }
 
@@ -87,6 +100,8 @@ final readonly class DbTransitionLog implements TransitionLog
     #[\Override]
     public function forSubject(string $workflow, string $subjectId): array
     {
+        $this->assertStorable($workflow, $subjectId);
+
         return $this->hydrateAll(
             $this->query()
                 ->where(['workflow' => $workflow, 'subject_id' => $subjectId])
@@ -98,6 +113,8 @@ final readonly class DbTransitionLog implements TransitionLog
     #[\Override]
     public function hasIdempotencyKey(string $workflow, string $subjectId, string $key): bool
     {
+        $this->assertStorable($workflow, $subjectId, $key);
+
         return $this->query()
             ->where(['workflow' => $workflow, 'subject_id' => $subjectId, 'idempotency_key' => $key])
             ->exists();
@@ -150,6 +167,26 @@ final readonly class DbTransitionLog implements TransitionLog
         return $this->db->createCommand()->delete($this->table, [
             '<', 'at', $this->utc($before),
         ])->execute();
+    }
+
+    /**
+     * Only where the driver's answer does not settle it is the key looked up.
+     */
+    private function isReplay(TransitionRecord $record, string $key, IntegrityException $exception): bool
+    {
+        return IdempotencyViolation::check($this->db->getDriverName(), $this->idempotencyIndex, $exception->errorInfo)
+            ?? $this->hasIdempotencyKey($record->workflow, $record->subjectId, $key);
+    }
+
+    /**
+     * PostgreSQL text cannot hold a NUL byte, and its client library cuts the
+     * value there without an error: the keys "x\0a" and "x\0b" became one.
+     */
+    private function assertStorable(string ...$values): void
+    {
+        if ($this->db->getDriverName() === 'pgsql' && str_contains(implode('', $values), "\0")) {
+            throw new \InvalidArgumentException('PostgreSQL cannot store a NUL byte in a transition record');
+        }
     }
 
     private function query(): Query

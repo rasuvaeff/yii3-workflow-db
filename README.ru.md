@@ -41,10 +41,10 @@
 composer require rasuvaeff/yii3-workflow-db
 ```
 
-`yiisoft/config` сам свяжет `TransitionLog` с `DbTransitionLog`. Затем миграция:
+`yiisoft/config` сам свяжет `TransitionLog` с `DbTransitionLog`. Затем миграции:
 
-Класс миграции — `Rasuvaeff\Yii3WorkflowDb\Migration\M260722000000CreateWorkflowTransitionsTable`,
-регистрируется по namespace:
+Миграции лежат в namespace `Rasuvaeff\Yii3WorkflowDb\Migration` и
+регистрируются по нему:
 
 ```php
 // config/common/di/migration.php
@@ -60,6 +60,14 @@ return [
 ```bash
 ./yii migrate:up
 ```
+
+| Миграция | Что делает |
+|---|---|
+| `M260722000000CreateWorkflowTransitionsTable` | таблица и индексы |
+| `M261231000000MakeWorkflowTransitionKeysCaseSensitive` | MySQL и MariaDB сравнивают `workflow`, `subject_id` и `idempotency_key` побайтно; на других базах ничего |
+
+Вторая на MySQL и MariaDB перестраивает таблицу, переходы на это время ждут.
+Обновление большой таблицы — в [UPGRADE.md](UPGRADE.md).
 
 `yiisoft/db-migration` строит миграцию через `Injector::make()`, поэтому она
 получает value object имени таблицы из контейнера так же, как и лог —
@@ -109,8 +117,19 @@ return [
 считают NULL в уникальном индексе различными — обычного индекса достаточно,
 чтобы строки без ключа повторялись свободно; MSSQL и Oracle считают их равными,
 поэтому там индекс покрывает только строки с ключом (filtered index в MSSQL,
-function-based в Oracle). Тесты гоняются на SQLite — ветки MSSQL/Oracle
-считайте best-effort и проверьте в своём окружении.
+function-based в Oracle). Тесты гоняются на SQLite, PostgreSQL, MySQL и MariaDB —
+ветки MSSQL/Oracle считайте best-effort и проверьте в своём окружении. Их
+collation не меняется: если ваша не различает регистр, как обычная по умолчанию
+в MSSQL, ключи и объекты, которые отличаются только регистром, — одно и то же.
+
+На MySQL и MariaDB у трёх ключевых колонок точная collation
+(`utf8mb4_0900_bin`, `utf8mb4_nopad_bin`): регистр, диакритика и пробелы в конце
+различаются. Если создаёте таблицу сами, сделайте так же и назовите уникальный
+индекс `uq_<table>_idempotency`: по этому имени распознаётся проигранная гонка.
+
+Текст в PostgreSQL не может содержать байт NUL: там `append()`,
+`hasIdempotencyKey()` и `forSubject()` бросают `InvalidArgumentException` на
+значение с ним.
 
 ## Использование
 
@@ -140,22 +159,9 @@ $log->prune(new DateTimeImmutable('-90 days'));
 
 Строка аудита пишется внутри `apply()`, то есть **после** того, как объект уже
 изменён в памяти. Если уникальный индекс отклонит запись, `applyOnce()` вернёт
-`false`, а объект в памяти уже «уехал». Оборачивайте вызов и сохранение сущности
-в одну транзакцию — или выбрасывайте объект, — чтобы проигранная гонка не попала
-в хранилище:
-
-```php
-$this->db->transaction(function () use ($order, $requestId): void {
-    if (!$this->registry->get('order')->applyOnce($order, 'ship', $requestId)) {
-        return;
-    }
-
-    $this->orders->save($order);
-});
-```
-
-`WorkflowTransaction` сводит рецепт к одному вызову — замыкание `then`
-выполняется в той же транзакции и только если переход действительно применился:
+`false`, а объект в памяти уже «уехал». К этому моменту отработали и слушатели
+перехода. `WorkflowTransaction` держит всё это в одной транзакции: замыкание
+`then` выполняется, только если переход применился, иначе всё откатывается:
 
 ```php
 use Rasuvaeff\Yii3WorkflowDb\WorkflowTransaction;
@@ -181,7 +187,39 @@ final readonly class ShipOrderHandler
 ```
 
 Упавший `save()` откатывает и строку аудита, поэтому ключ не сжигается и повтор
-может пройти.
+может пройти. После `false` объект нужно выбросить.
+
+Вручную — бросайте исключение, чтобы транзакция откатилась. Обычный `return`
+закоммитит строки, которые записали слушатели проигравшего вызова:
+
+```php
+try {
+    $this->db->transaction(function () use ($order, $requestId): void {
+        if (!$this->registry->get('order')->applyOnce($order, 'ship', $requestId)) {
+            throw new AlreadyApplied();   // ваше исключение
+        }
+
+        $this->orders->save($order);
+    });
+} catch (AlreadyApplied) {
+    return;
+}
+```
+
+Чего транзакция не решает:
+
+- **Разные ключи не исключают друг друга.** Два запроса загрузили один заказ и
+  вызвали `ship` и `cancel` каждый со своим ключом: оба успешны, побеждает
+  последнее сохранение. Блокируйте строку при загрузке (`SELECT ... FOR UPDATE`
+  в той же транзакции) или сохраняйте с проверкой версии.
+- **Слушатель `TransitionReplayed` работает внутри транзакции, которую
+  откатят.** Записанное через то же соединение пропадёт. Считайте и логируйте
+  там, а пишите после того, как `applyOnce()` вернул `false`.
+- **Почта, очереди и другие системы не откатываются.** Слушатели проигравшего
+  вызова уже отработали: отправляйте такое после того, как вызов вернул `true`.
+- **Слушателю, который применяет следующий переход** того же объекта, нужен
+  `rasuvaeff/yii3-workflow` 1.2.0. До неё оба получали один ключ, и вызов
+  возвращал `false`.
 
 ### Очистка
 
@@ -219,9 +257,11 @@ make test-integration
 make mutation    # нужен pcov; Makefile его ставит
 ```
 
-Unit- и интеграционные тесты идут на in-memory SQLite, поэтому для базы и
-миграций сервер не нужен. `make build` запускает unit-набор; для SQLite
-интеграционных тестов используйте `make test-integration`. PHP и Composer на
+Unit- и интеграционные тесты идут на in-memory SQLite. `make build` запускает
+unit-набор; для интеграционного используйте `make test-integration`. Collation и
+проигранные гонки видны только на настоящем сервере: `CrossDatabaseTest`
+работает, когда `WORKFLOW_TEST_DB` — `mysql`, `mariadb` или `pgsql` (CI гоняет
+все три; база и пароль `workflow`, порт в `WORKFLOW_TEST_PORT`). PHP и Composer на
 хосте нет — все цели выполняются в Docker-образе `composer:2`.
 
 ## Лицензия

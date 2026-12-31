@@ -7,7 +7,8 @@ Compact API reference for LLM coding assistants.
 ```
 composer require rasuvaeff/yii3-workflow-db
 # register namespace Rasuvaeff\Yii3WorkflowDb\Migration via MigrationService::setSourceNamespaces()
-# migration class: Rasuvaeff\Yii3WorkflowDb\Migration\M260722000000CreateWorkflowTransitionsTable
+# M260722000000CreateWorkflowTransitionsTable
+# M261231000000MakeWorkflowTransitionKeysCaseSensitive (MySQL/MariaDB only; rebuilds the table)
 ./yii migrate:up
 ```
 
@@ -24,13 +25,24 @@ composer require rasuvaeff/yii3-workflow-db
   `DuplicateIdempotencyKey` on violation, which `IdempotentWorkflow::applyOnce()`
   reports as `false`.
 - The audit row is written INSIDE `apply()`, after the subject was mutated in
-  memory. Wrap `applyOnce()` + the entity save in one transaction, otherwise a
-  lost race can still be persisted.
+  memory and its listeners ran. Use `WorkflowTransaction`: it rolls everything
+  back when the transition was not applied. By hand, THROW on `false` inside
+  `$db->transaction()`; a `return` commits what the listeners wrote.
+- What a `TransitionReplayed` listener writes through the same connection is
+  rolled back too. Write after `applyOnce()` returned `false`.
+- Different keys do not exclude each other: concurrent `ship` and `cancel` with
+  their own keys both apply. Lock the entity row or save with a version check.
+- A lost race is recognised by the driver's error and the index name
+  `uq_<table>_idempotency`; keep that name in a hand-made schema.
+- MySQL/MariaDB: the key columns have an exact collation, so case, accents and
+  trailing spaces count. PostgreSQL: a NUL byte in a value is an
+  `InvalidArgumentException`.
+- Listeners that apply a further transition need `rasuvaeff/yii3-workflow` 1.2.0.
 - A NULL idempotency key repeats freely; a non-null one is unique per subject.
   The migration adapts the unique index to the driver: plain on MySQL/
   PostgreSQL/SQLite (NULLs are distinct there), filtered on MSSQL,
-  function-based on Oracle (both compare NULLs as equal). Only the SQLite path
-  is covered by tests.
+  function-based on Oracle (both compare NULLs as equal). The MSSQL and
+  Oracle paths are not tested on a server.
 - Timestamps are normalised to UTC and stored as ATOM strings (`string(30)`),
   so ordering is lexicographic on every driver; `id` order equals chronological
   order. Without the normalisation a varying UTC offset (DST, mixed-timezone
@@ -39,7 +51,8 @@ composer require rasuvaeff/yii3-workflow-db
   `prune()` and `workflow:transitions:prune`. Pruning also forgets idempotency
   keys: a replay older than the retention window is applied again, so keep the
   window longer than the longest plausible replay.
-- Tests run on in-memory SQLite; the schema in tests mirrors the migration and
+- Tests run on in-memory SQLite, `CrossDatabaseTest` on PostgreSQL, MySQL and
+  MariaDB in CI; the schema in tests mirrors the migration and
   must be kept in sync with it.
 
 ## Configuration (params.php)
@@ -79,7 +92,8 @@ final readonly class DbTransitionLog implements \Rasuvaeff\Yii3Workflow\Audit\Tr
 }
 
 // applyOnce() + your persistence in ONE database transaction, so a failed save
-// cannot burn the idempotency key. `then` runs only when the transition applied.
+// cannot burn the idempotency key. `then` runs only when the transition applied;
+// otherwise the transaction is rolled back and the call returns false.
 final readonly class WorkflowTransaction
 {
     public function __construct(ConnectionInterface $db);
@@ -131,13 +145,13 @@ workflow_transitions
 ## Minimal example
 
 ```php
-$this->db->transaction(function () use ($order, $requestId): void {
-    if (!$this->registry->get('order')->applyOnce($order, 'ship', $requestId)) {
-        return;   // replay
-    }
-
-    $this->orders->save($order);
-});
+$applied = $this->workflowTransaction->applyOnce(
+    $this->registry->get('order'),
+    $order,
+    'ship',
+    $requestId,
+    then: fn() => $this->orders->save($order),
+);   // false = replay
 
 $history = $this->log->forSubject('order', $order->getId());
 ```

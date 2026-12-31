@@ -42,7 +42,7 @@ composer require rasuvaeff/yii3-workflow-db
 ```
 
 `yiisoft/config` wires `TransitionLog` to `DbTransitionLog` automatically.
-Register the bundled migration (`Rasuvaeff\Yii3WorkflowDb\Migration\M260722000000CreateWorkflowTransitionsTable`)
+Register the bundled migrations (namespace `Rasuvaeff\Yii3WorkflowDb\Migration`)
 **by namespace** — no vendor paths:
 
 ```php
@@ -59,6 +59,14 @@ return [
 ```bash
 ./yii migrate:up
 ```
+
+| Migration | What it does |
+|---|---|
+| `M260722000000CreateWorkflowTransitionsTable` | the table and its indexes |
+| `M261231000000MakeWorkflowTransitionKeysCaseSensitive` | MySQL and MariaDB compare `workflow`, `subject_id` and `idempotency_key` byte for byte; nothing on other databases |
+
+The second one rebuilds the table on MySQL and MariaDB, and transitions wait
+meanwhile. Upgrading a large table: see [UPGRADE.md](UPGRADE.md).
 
 `yiisoft/db-migration` resolves the migration through `Injector::make()`, so
 it picks up the table-name value object from the container the same way the
@@ -114,8 +122,18 @@ The migration adapts the unique index to the driver. MySQL, PostgreSQL and
 SQLite treat NULLs in a unique index as distinct, so a plain index already lets
 key-less rows repeat; MSSQL and Oracle compare them as equal, so there the
 index covers keyed rows only (a filtered index on MSSQL, a function-based one
-on Oracle). Tests run against SQLite — treat the MSSQL/Oracle paths as
-best-effort and verify them in your environment.
+on Oracle). Tests run against SQLite, PostgreSQL, MySQL and MariaDB — treat the
+MSSQL/Oracle paths as best-effort and verify them in your environment. Their
+collations are left as they are: where yours ignores case, as the usual default
+of MSSQL does, keys and subjects that differ only in case are one.
+
+On MySQL and MariaDB the three key columns have an exact collation
+(`utf8mb4_0900_bin`, `utf8mb4_nopad_bin`), so case, accents and trailing spaces
+count. If you create the table yourself, do the same and name the unique index
+`uq_<table>_idempotency`: a lost race is recognised by that name.
+
+PostgreSQL text cannot hold a NUL byte: there `append()`, `hasIdempotencyKey()`
+and `forSubject()` throw an `InvalidArgumentException` for a value with one.
 
 ## Usage
 
@@ -145,22 +163,10 @@ $log->prune(new DateTimeImmutable('-90 days'));
 
 A transition writes its audit row inside `apply()`, i.e. **after** the subject
 has already been mutated in memory. When the unique index rejects that write,
-`applyOnce()` returns `false` while the object in memory has moved on. Wrap the
-call and the entity save in one transaction — or discard the object — so a lost
-race cannot be persisted:
-
-```php
-$this->db->transaction(function () use ($order, $requestId): void {
-    if (!$this->registry->get('order')->applyOnce($order, 'ship', $requestId)) {
-        return;
-    }
-
-    $this->orders->save($order);
-});
-```
-
-`WorkflowTransaction` makes the recipe a single call — the `then` closure runs
-inside the same transaction and only when the transition was actually applied:
+`applyOnce()` returns `false` while the object in memory has moved on. By then
+the listeners of the transition have run too. `WorkflowTransaction` puts all of
+it into one transaction: the `then` closure runs only when the transition was
+applied, and otherwise everything is rolled back:
 
 ```php
 use Rasuvaeff\Yii3WorkflowDb\WorkflowTransaction;
@@ -186,7 +192,39 @@ final readonly class ShipOrderHandler
 ```
 
 A failed save rolls the audit row back with everything else, so the key is not
-burnt and a retry can succeed.
+burnt and a retry can succeed. Discard the object after `false`.
+
+By hand, throw to roll back. A plain `return` would commit the rows the
+listeners of the lost call wrote:
+
+```php
+try {
+    $this->db->transaction(function () use ($order, $requestId): void {
+        if (!$this->registry->get('order')->applyOnce($order, 'ship', $requestId)) {
+            throw new AlreadyApplied();   // your own exception
+        }
+
+        $this->orders->save($order);
+    });
+} catch (AlreadyApplied) {
+    return;
+}
+```
+
+What the transaction does not decide:
+
+- **Different keys do not exclude each other.** Two requests that load the same
+  order and call `ship` and `cancel` with keys of their own both succeed, and
+  the last save wins. Lock the row when you load it (`SELECT ... FOR UPDATE` in
+  the same transaction) or save with a version check.
+- **A `TransitionReplayed` listener runs inside the transaction that is rolled
+  back.** What it writes through the same connection is lost. Count and log
+  there, and write after `applyOnce()` returned `false`.
+- **Mail, queues and other systems are not rolled back.** The listeners of the
+  losing call have run: send such things after the call returned `true`.
+- **A listener that applies a further transition** of the same subject needs
+  `rasuvaeff/yii3-workflow` 1.2.0. Before that both got one key, and the call
+  returned `false`.
 
 ### Pruning
 
@@ -224,9 +262,11 @@ make test-integration
 make mutation    # requires pcov; the Makefile bootstraps it
 ```
 
-Unit and integration tests run against in-memory SQLite, so the database and
-migration paths need no server. `make build` runs the unit suite; run
-`make test-integration` for the SQLite integration suite. No PHP or Composer on
+Unit and integration tests run against in-memory SQLite. `make build` runs the
+unit suite; run `make test-integration` for the integration suite. Collations
+and lost races need a real server: `CrossDatabaseTest` runs when
+`WORKFLOW_TEST_DB` is `mysql`, `mariadb` or `pgsql` (CI does all three;
+database and password `workflow`, port in `WORKFLOW_TEST_PORT`). No PHP or Composer on
 the host: every target runs inside the `composer:2` Docker image.
 
 ## License
