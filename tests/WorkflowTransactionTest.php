@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3WorkflowDb\Tests;
 
+use Rasuvaeff\Yii3Workflow\Audit\TransitionRecord;
 use Rasuvaeff\Yii3Workflow\IdempotentWorkflow;
 use Rasuvaeff\Yii3Workflow\SubjectIdentity;
 use Rasuvaeff\Yii3Workflow\WorkflowFactory;
 use Rasuvaeff\Yii3WorkflowDb\DbTransitionLog;
 use Rasuvaeff\Yii3WorkflowDb\WorkflowTransaction;
+use Symfony\Component\Workflow\Event\EnteredEvent;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Lifecycle\AfterTest;
@@ -19,6 +21,7 @@ use Yiisoft\Db\Connection\ConnectionInterface;
 use Yiisoft\Db\Sqlite\Connection as SqliteConnection;
 use Yiisoft\Db\Sqlite\Driver as SqliteDriver;
 use Yiisoft\Test\Support\Clock\StaticClock;
+use Yiisoft\Test\Support\EventDispatcher\SimpleEventDispatcher;
 use Yiisoft\Test\Support\SimpleCache\MemorySimpleCache;
 
 enum TxOrderStatus: string
@@ -151,16 +154,48 @@ final class WorkflowTransactionTest
         Assert::same(\count($this->log->forSubject('order', 'order-1')), 1);
     }
 
+    /**
+     * The listeners of the transition have run by the time the index refuses
+     * the record. The rival here is a listener that takes the key first.
+     */
+    public function aLostRaceTakesTheRowsOfItsListenersAway(): void
+    {
+        $this->db->createCommand(sql: 'CREATE TABLE note (note TEXT)')->execute();
+        $workflow = $this->workflow(new SimpleEventDispatcher(function (object $event): void {
+            if ($event instanceof EnteredEvent) {
+                $this->db->createCommand()->insert('note', ['note' => 'listener'])->execute();
+                $this->log->append(new TransitionRecord(
+                    workflow: 'order',
+                    subjectId: 'order-1',
+                    transition: 'pay',
+                    from: 'pending',
+                    to: 'paid',
+                    at: new \DateTimeImmutable('2026-07-23T12:00:00+00:00'),
+                    idempotencyKey: 'req-1',
+                ));
+            }
+        }));
+
+        $this->db->transaction(function () use ($workflow): void {
+            $this->db->createCommand()->insert('note', ['note' => 'caller'])->execute();
+            Assert::false($this->transaction->applyOnce($workflow, new TxOrder(), 'pay', 'req-1'));
+        });
+
+        Assert::same($this->db->createCommand('SELECT note FROM note')->queryColumn(), ['caller']);
+        Assert::same($this->log->forSubject('order', 'order-1'), []);
+    }
+
     public function worksWithoutAPersistenceClosure(): void
     {
         Assert::true($this->transaction->applyOnce($this->workflow(), new TxOrder(), 'pay', 'req-1'));
         Assert::same(\count($this->log->forSubject('order', 'order-1')), 1);
     }
 
-    private function workflow(): IdempotentWorkflow
+    private function workflow(?SimpleEventDispatcher $dispatcher = null): IdempotentWorkflow
     {
         return (new WorkflowFactory(
             clock: new StaticClock(new \DateTimeImmutable('2026-07-23T12:00:00+00:00')),
+            dispatcher: $dispatcher,
             log: $this->log,
         ))->create('order', [
             'initial' => TxOrderStatus::Pending,

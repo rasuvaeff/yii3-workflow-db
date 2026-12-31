@@ -14,5 +14,4 @@ php examples/audit-trail.php
 ```
 
 The script creates the schema inline, mirroring
-`migrations/M260722000000CreateWorkflowTransitionsTable`. In an application you
-run that migration instead and let the container build `DbTransitionLog`.
+the migrations in `src/Migration/`. In an application you run them instead and let the container build `DbTransitionLog`.

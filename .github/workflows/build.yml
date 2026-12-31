@@ -193,6 +193,84 @@ jobs:
       - name: Integration tests
         run: composer test:integration
 
+  database-integration:
+    name: ${{ matrix.database }} integration
+    runs-on: ubuntu-latest
+
+    # deliberately ungated: a matrix job skipped by the `changes` filter reports
+    # a single check under the raw, unexpanded name, which wedges a PR forever
+    # once that name is a required status check
+
+    strategy:
+      fail-fast: false
+      matrix:
+        database:
+          - mysql
+          - mariadb
+          - pgsql
+
+    services:
+      mysql:
+        image: mysql:8.4@sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb
+        env:
+          MYSQL_DATABASE: workflow
+          MYSQL_ROOT_PASSWORD: workflow
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -hlocalhost -uroot -pworkflow"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      # MariaDB separately from MySQL: its default collations ignore trailing
+      # spaces as well, and it has another exact collation
+      mariadb:
+        image: mariadb:11.8@sha256:6422478cb8e159f080fb1d8ccf65101e26fe51385787fde7d16c3b165a331f15
+        env:
+          MARIADB_DATABASE: workflow
+          MARIADB_ROOT_PASSWORD: workflow
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      postgres:
+        image: postgres:17@sha256:a426e44bac0b759c95894d68e1a0ac03ecc20b619f498a91aae373bf06d8508d
+        env:
+          POSTGRES_DB: workflow
+          POSTGRES_PASSWORD: workflow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d workflow"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2
+        with:
+          php-version: '8.4'
+          coverage: none
+          extensions: json, mbstring, pdo_mysql, pdo_pgsql, pdo_sqlite
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Run integration suite
+        run: vendor/bin/testo --suite=Integration
+        env:
+          WORKFLOW_TEST_DB: ${{ matrix.database }}
+
   coverage:
     name: Coverage & Mutation
     needs: changes

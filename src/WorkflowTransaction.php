@@ -17,6 +17,12 @@ use Yiisoft\Db\Connection\ConnectionInterface;
  * closure runs inside the same transaction and only when the transition was
  * actually applied.
  *
+ * When the transition was not applied, the transaction is rolled back: the
+ * loser of a race has already run the listeners of the transition, and what
+ * they wrote to this database must not stay. A listener of `TransitionReplayed`
+ * that writes to the same connection loses its row for the same reason; act on
+ * the returned `false` instead.
+ *
  * @api
  */
 final readonly class WorkflowTransaction
@@ -39,16 +45,22 @@ final readonly class WorkflowTransaction
         array $context = [],
         ?\Closure $then = null,
     ): bool {
-        return $this->db->transaction(
-            static function () use ($workflow, $subject, $transitionName, $idempotencyKey, $context, $then): bool {
-                $applied = $workflow->applyOnce($subject, $transitionName, $idempotencyKey, $context);
+        try {
+            $this->db->transaction(
+                static function () use ($workflow, $subject, $transitionName, $idempotencyKey, $context, $then): void {
+                    if (!$workflow->applyOnce($subject, $transitionName, $idempotencyKey, $context)) {
+                        throw new ReplaySkipped();
+                    }
 
-                if ($applied && $then !== null) {
-                    $then();
-                }
+                    if ($then instanceof \Closure) {
+                        $then();
+                    }
+                },
+            );
+        } catch (ReplaySkipped) {
+            return false;
+        }
 
-                return $applied;
-            },
-        );
+        return true;
     }
 }
